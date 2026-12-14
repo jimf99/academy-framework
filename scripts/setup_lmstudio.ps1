@@ -161,7 +161,7 @@ function Get-ModelsRoot {
 
 function Get-ModelFile {
     $dest = Join-Path (Get-ModelsRoot) "Qwen\Qwen2.5-Coder-7B-Instruct-GGUF\$ModelFile"
-    if ((Test-Path $dest) -and (Get-Item $dest).Length -gt 1GB) {
+    if ((Test-Path $dest) -and (Get-Item $dest).Length -gt 4GB) {
         return $dest
     }
     return $null
@@ -186,7 +186,7 @@ function Test-LMStudioServer {
 function Install-LMStudio {
     if (Test-LMStudio) {
         Write-OK "LM Studio is installed."
-        return
+        return $true
     }
 
     Write-Warn "LM Studio is not installed."
@@ -213,12 +213,43 @@ function Ensure-Model {
     New-Item -ItemType Directory -Force -Path $destDir | Out-Null
     $dest = Join-Path $destDir $ModelFile
 
-    & curl.exe -fL --retry 3 -C - -o $dest $ModelUrl
-    if ($LASTEXITCODE -ne 0) {
-        Write-Fail "Download failed (curl exit $LASTEXITCODE)."
+    # Download with a live progress bar. curl's own output goes to log
+    # files so the console stays clean; -C - resumes partial downloads.
+    $errLog = "$dest.curl.err"
+    $outLog = "$dest.curl.out"
+
+    $proc = Start-Process curl.exe `
+        -ArgumentList @('-fL', '--retry', '3', '-C', '-', '-o', $dest, $ModelUrl) `
+        -NoNewWindow -PassThru `
+        -RedirectStandardError $errLog `
+        -RedirectStandardOutput $outLog
+
+    $expectedBytes = $ModelSizeMB * 1MB
+    while (-not $proc.HasExited) {
+        if (Test-Path $dest) {
+            $doneBytes = (Get-Item $dest).Length
+            $pct = [math]::Min(100, [math]::Round($doneBytes / $expectedBytes * 100))
+            Write-Progress `
+                -Activity "Downloading $ModelFile" `
+                -Status ("{0:N0} MB of ~{1:N0} MB" -f ($doneBytes / 1MB), $ModelSizeMB) `
+                -PercentComplete $pct
+        }
+        else {
+            Write-Progress -Activity "Downloading $ModelFile" -Status "Connecting..."
+        }
+        Start-Sleep -Seconds 2
+    }
+    $proc.WaitForExit()
+    Write-Progress -Activity "Downloading $ModelFile" -Completed
+
+    if ($proc.ExitCode -ne 0) {
+        Write-Fail "Download failed (curl exit $($proc.ExitCode))."
+        $tail = Get-Content $errLog -Tail 5 -ErrorAction SilentlyContinue
+        if ($tail) { Write-Warn ($tail -join "`n") }
         return $false
     }
 
+    Remove-Item $errLog, $outLog -ErrorAction SilentlyContinue
     Write-OK "Model downloaded: $dest"
     return $true
 }
@@ -278,16 +309,38 @@ function Register-Autostart {
         -Execute $lms `
         -Argument "server start --port $Port"
 
-    $trigger = New-ScheduledTaskTrigger -AtLogOn
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 
-    Register-ScheduledTask `
-        -TaskName $taskName `
-        -Action $action `
-        -Trigger $trigger `
-        -Description "Starts the LM Studio local model server at logon" `
-        | Out-Null
+    try {
+        Register-ScheduledTask `
+            -TaskName $taskName `
+            -Action $action `
+            -Trigger $trigger `
+            -Description "Starts the LM Studio local model server at logon" `
+            -ErrorAction Stop | Out-Null
 
-    Write-OK "Autostart task '$taskName' registered."
+        Write-OK "Autostart task '$taskName' registered."
+        return
+    }
+    catch {
+        Write-Warn "Scheduled task registration failed: $($_.Exception.Message)"
+    }
+
+    # Fallback: a .cmd in the Startup folder needs no elevation.
+    $startupDir =
+        "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
+    $cmdPath = Join-Path $startupDir "lmstudio-server.cmd"
+
+    try {
+        Set-Content -Path $cmdPath -Encoding ASCII -Value `
+            '@echo off', "`"$lms`" server start --port $Port"
+
+        Write-OK "Autostart via Startup folder: $cmdPath"
+    }
+    catch {
+        Write-Warn "Could not create startup entry either."
+        Write-Warn "Start the server manually with: lms server start --port $Port"
+    }
 }
 
 function Show-Summary {
